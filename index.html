@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Head-Tracking · Gaussian Splatting</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0d14; font-family: system-ui, sans-serif; color: #fff; }
+  canvas#gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #text {
+    position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; pointer-events: none; padding: 0 8vw;
+    text-shadow: 0 2px 30px rgba(0,0,0,.7), 0 0 4px rgba(0,0,0,.5);
+  }
+  #text h1 { font-size: clamp(2.4rem, 8vw, 6rem); margin: 0 0 .3em; letter-spacing: .02em; font-weight: 700; }
+  #text p { font-size: clamp(1rem, 2.2vw, 1.6rem); max-width: 34em; margin: 0; line-height: 1.5; }
+  #ui { position: fixed; left: 16px; bottom: 16px; right: 190px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; z-index: 5; font-size: 14px; }
+  button, label.btn { background: rgba(0,0,0,.55); color: #fff; border: 1px solid rgba(255,255,255,.35); padding: 9px 14px; border-radius: 10px; font-size: 14px; cursor: pointer; backdrop-filter: blur(6px); }
+  button:hover, label.btn:hover { background: rgba(0,0,0,.8); }
+  .pill { background: rgba(0,0,0,.45); padding: 8px 12px; border-radius: 10px; backdrop-filter: blur(6px); display: flex; gap: 8px; align-items: center; }
+  .pill input[type=range] { width: 110px; }
+  #cam { position: fixed; right: 16px; bottom: 16px; width: 160px; border-radius: 10px; opacity: .85; transform: scaleX(-1); display: none; z-index: 5; border: 1px solid rgba(255,255,255,.3); }
+  #drop { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; font-size: 2rem; background: rgba(20,30,80,.6); z-index: 10; pointer-events: none; }
+  #hide { position: fixed; top: 12px; right: 12px; z-index: 6; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="text">
+  <h1>Blick hinein</h1>
+  <p>Der Text bleibt, wo er ist. Bewege deinen Kopf – hinter dem Bildschirm entsteht eine echte 3D-Szene.</p>
+</div>
+<video id="cam" playsinline muted></video>
+<div id="drop">Splat-Datei hier ablegen (.splat .ply .spz .ksplat)</div>
+<button id="hide" title="Bedienelemente ein-/ausblenden (H)">☰</button>
+
+<div id="ui">
+  <button id="start">Kamera starten</button>
+  <button id="center" style="display:none">Zentrieren</button>
+  <label class="btn">Eigene Szene laden<input id="file" type="file" accept=".splat,.ply,.spz,.ksplat" hidden></label>
+  <button id="flip">Szene umdrehen</button>
+  <button id="full">Vollbild</button>
+  <span class="pill">Tiefe <input id="gain" type="range" min="0.3" max="3" step="0.05" value="1.2"></span>
+  <span class="pill">Größe <input id="size" type="range" min="0.3" max="4" step="0.05" value="1"></span>
+  <span class="pill">Abstand <input id="dist" type="range" min="0" max="4" step="0.05" value="1"></span>
+  <span class="pill" id="status">Lade Szene …</span>
+</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/",
+  "@sparkjsdev/spark": "https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@2.4.0/dist/spark.module.js"
+} }
+</script>
+
+<script type="module">
+import * as THREE from "three";
+import { SplatMesh, SparkRenderer } from "@sparkjsdev/spark";
+
+const SAMPLES = { nike: "nike.splat", plush: "plush.splat", train: "train.splat", room: "room.splat", garden: "garden.splat" };
+const pick = new URLSearchParams(location.search).get("scene") || "nike";
+const DEFAULT_SCENE = "https://huggingface.co/cakewalk/splat-data/resolve/main/" + (SAMPLES[pick] || SAMPLES.nike);
+const $ = id => document.getElementById(id);
+const statusEl = $("status");
+
+// ---------- Renderer / Szene ----------
+const canvas = $("gl");
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, alpha: false });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+const spark = new SparkRenderer({ renderer });
+scene.add(spark);
+const camera = new THREE.PerspectiveCamera(60, 1, 0.05, 100);
+
+// Welt: Bildschirm = Rechteck bei z = 0 mit Höhe 1 (Einheit = Bildschirmhöhe).
+// Die Szene liegt dahinter (z < 0), das Auge sitzt davor (z > 0).
+const state = { aspect: 1, flipped: true, gain: 1.2, size: 1, dist: 1 };
+const pivot = new THREE.Group();
+scene.add(pivot);
+let splat = null, center = new THREE.Vector3(), extent = 1;
+
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false);
+  state.aspect = w / h;
+}
+addEventListener("resize", resize); resize();
+
+function layout() {
+  if (!splat) return;
+  const s = (1.6 / extent) * state.size;           // Szene auf ca. 1.6 Bildschirmhöhen einpassen
+  pivot.scale.setScalar(s);
+  pivot.position.set(0, 0, -0.35 - 0.9 * state.dist);
+  splat.quaternion.set(state.flipped ? 1 : 0, 0, 0, state.flipped ? 0 : 1); // 180° um X
+  const c = center.clone().applyQuaternion(splat.quaternion);
+  splat.position.copy(c).multiplyScalar(-1);
+}
+
+async function loadSplat(opts, label) {
+  statusEl.textContent = "Lade " + label + " …";
+  if (splat) { pivot.remove(splat); splat.dispose?.(); splat = null; }
+  const mesh = new SplatMesh(opts);
+  try {
+    await mesh.initialized;
+    // Robuste Einpassung: 5–95 %-Perzentile der Splat-Mittelpunkte (Ausreißer/„Floater“ ignorieren)
+    const xs = [], ys = [], zs = [];
+    const n = mesh.numSplats || 0, step = Math.max(1, Math.floor(n / 150000));
+    let i0 = 0;
+    mesh.forEachSplat((i, c, scales, q, opacity) => {
+      if ((i0++ % step) === 0 && opacity > 0.3) { xs.push(c.x); ys.push(c.y); zs.push(c.z); }
+    });
+    if (xs.length > 100) {
+      const pct = (a, p) => { a.sort((u, v) => u - v); return a[Math.floor(p * (a.length - 1))]; };
+      const lo = [pct(xs, .05), pct(ys, .05), pct(zs, .05)], hi = [pct(xs, .95), pct(ys, .95), pct(zs, .95)];
+      center.set((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2);
+      extent = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) || 1;
+    } else { center.set(0, 0, 0); extent = 4; }
+    splat = mesh; pivot.add(splat); layout();
+    statusEl.textContent = "Bereit" + (camStarted ? " · Kopf wird erkannt" : " · Maus bewegen");
+  } catch (e) {
+    console.error(e);
+    statusEl.textContent = "Szene konnte nicht geladen werden";
+  }
+}
+loadSplat({ url: DEFAULT_SCENE }, "Beispielszene „" + pick + "“");
+
+// ---------- Off-Axis-Projektion ----------
+const eye = new THREE.Vector3(0, 0, 1.6), eyeT = new THREE.Vector3(0, 0, 1.6);
+const near = 0.05, far = 100;
+function applyOffAxis() {
+  const sw = state.aspect, sh = 1;
+  camera.position.copy(eye);
+  camera.quaternion.identity();
+  const k = near / eye.z;
+  camera.projectionMatrix.makePerspective(
+    (-sw / 2 - eye.x) * k, (sw / 2 - eye.x) * k,
+    (sh / 2 - eye.y) * k, (-sh / 2 - eye.y) * k, near, far);
+  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+  camera.updateMatrixWorld(true);
+}
+renderer.setAnimationLoop(() => {
+  eye.lerp(eyeT, 0.18);
+  applyOffAxis();
+  renderer.render(scene, camera);
+});
+
+// ---------- Eingabe: Maus (Fallback) ----------
+let camStarted = false;
+const EYE_Z0 = 1.6;
+function setEyeFromHead(hx, hy, hz) {        // hx,hy ≈ -1..1, hz = Abstandsfaktor (1 = Ausgangsabstand)
+  eyeT.x = hx * state.aspect * 0.5 * state.gain;
+  eyeT.y = hy * 0.5 * state.gain;
+  eyeT.z = Math.min(3.5, Math.max(0.7, EYE_Z0 * hz));
+}
+addEventListener("pointermove", e => {
+  if (camStarted) return;
+  setEyeFromHead((e.clientX / innerWidth - 0.5) * 2, -(e.clientY / innerHeight - 0.5) * 2, 1);
+});
+
+// ---------- Kopf-Tracking (MediaPipe) ----------
+const video = $("cam");
+let raw = { x: 0, y: 0, w: 0.3 }, calib = null;
+$("center").onclick = () => { calib = { ...raw }; };
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  statusEl.textContent = "Lade Gesichtserkennung …";
+  try {
+    const base = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+    const vision = await import(base + "/vision_bundle.mjs");
+    const fileset = await vision.FilesetResolver.forVisionTasks(base + "/wasm");
+    const detector = await vision.FaceDetector.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite", delegate: "GPU" },
+      runningMode: "VIDEO"
+    });
+    statusEl.textContent = "Warte auf Kamera-Erlaubnis …";
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: "user" } });
+    await video.play();
+    video.style.display = "block";
+    $("start").style.display = "none"; $("center").style.display = "";
+    camStarted = true;
+    let lastT = -1, lost = 0;
+    const sm = { x: 0, y: 0, w: 0.3 };
+    const loop = () => {
+      if (video.videoWidth && video.currentTime !== lastT) {
+        lastT = video.currentTime;
+        const f = detector.detectForVideo(video, performance.now()).detections[0]?.boundingBox;
+        if (f) {
+          lost = 0;
+          const vw = video.videoWidth, vh = video.videoHeight;
+          raw.x = -((f.originX + f.width / 2) / vw - 0.5) * 2;   // Kamerabild ungespiegelt → Vorzeichen drehen
+          raw.y = -((f.originY + f.height / 2) / vh - 0.5) * 2;
+          raw.w = f.width / vw;
+          if (!calib) calib = { ...raw };
+          const a = 0.5;                                        // leichte Vorglättung
+          sm.x += (raw.x - sm.x) * a; sm.y += (raw.y - sm.y) * a; sm.w += (raw.w - sm.w) * a;
+          setEyeFromHead(sm.x - calib.x, sm.y - calib.y, calib.w / sm.w);
+          statusEl.textContent = "Kopf erkannt";
+        } else if (++lost > 30) statusEl.textContent = "Kein Gesicht gefunden";
+      }
+      requestAnimationFrame(loop);
+    };
+    loop();
+  } catch (e) {
+    console.error(e);
+    statusEl.textContent = "Kamera/Modell nicht verfügbar – Maus-Modus (" + (e.name || "Fehler") + ")";
+    $("start").disabled = false;
+  }
+};
+
+// ---------- UI ----------
+$("gain").oninput = e => state.gain = +e.target.value;
+$("size").oninput = e => { state.size = +e.target.value; layout(); };
+$("dist").oninput = e => { state.dist = +e.target.value; layout(); };
+$("flip").onclick = () => { state.flipped = !state.flipped; layout(); };
+$("full").onclick = () => { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}); };
+let uiHidden = false;
+const toggleUI = () => { uiHidden = !uiHidden; $("ui").style.display = uiHidden ? "none" : "flex"; };
+$("hide").onclick = toggleUI;
+addEventListener("keydown", e => { if (e.key.toLowerCase() === "h") toggleUI(); });
+
+async function loadFile(file) {
+  if (!file) return;
+  loadSplat({ fileBytes: await file.arrayBuffer(), fileName: file.name }, file.name);
+}
+$("file").onchange = e => loadFile(e.target.files[0]);
+addEventListener("dragover", e => { e.preventDefault(); $("drop").style.display = "flex"; });
+addEventListener("dragleave", e => { if (!e.relatedTarget) $("drop").style.display = "none"; });
+addEventListener("drop", e => { e.preventDefault(); $("drop").style.display = "none"; loadFile(e.dataTransfer.files[0]); });
+window.__ready = () => !!splat;
+</script>
+</body>
+</html>
